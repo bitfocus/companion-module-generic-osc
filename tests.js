@@ -6,11 +6,16 @@
  * Assertions: node:assert
  */
 
-import { describe, it, mock, before } from 'node:test';
+import { describe, it, mock, before, afterEach } from 'node:test';
 import assert from 'node:assert/strict';
-import osc from 'osc';
+import dgram from 'node:dgram';
+import net from 'node:net';
+import { once } from 'node:events';
+import { OscTcpPort } from '@companion-app/osc';
+import { readOscPacket, writeOscPacket } from '@companion-app/osc/codec';
+import { slip } from '@companion-app/osc/framing';
 import * as helpers from './helpers.js';
-import { onDataHandler } from './osc-feedback.js';
+import { onMessageReceived } from './osc-feedback.js';
 import { OSCUDPClient } from './osc-udp.js';
 import { OSCTCPClient } from './osc-tcp.js';
 import { OSCRawClient } from './osc-raw.js';
@@ -318,69 +323,417 @@ describe('helpers.js', () => {
 	});
 });
 
+function createRoot() {
+	return {
+		log: mock.fn(),
+		updateStatus: mock.fn(),
+		setVariableValues: mock.fn(),
+		checkAllFeedbacks: mock.fn(),
+		onDataReceived: {},
+	};
+}
+
+const lastStatus = (root) => root.updateStatus.mock.calls.at(-1)?.arguments[0];
+const allVariables = (root) => Object.assign({}, ...root.setVariableValues.mock.calls.map((c) => c.arguments[0]));
+
+async function waitFor(check, what = 'condition') {
+	const start = Date.now();
+	while (!check()) {
+		if (Date.now() - start > 2000) throw new Error(`Timed out waiting for ${what}`);
+		await new Promise((resolve) => setTimeout(resolve, 5));
+	}
+}
+
+// A port that is free, for the module to bind or for nothing to be listening on
+async function freePort() {
+	const server = net.createServer().listen(0, '127.0.0.1');
+	await once(server, 'listening');
+	const { port } = server.address();
+	server.close();
+	await once(server, 'close');
+	return port;
+}
+
+const sentArgs = [
+	{ type: 'i', value: 42 },
+	{ type: 'f', value: 1 },
+	{ type: 's', value: 'hello world' },
+	{ type: 'T' },
+	{ type: 'F' },
+	{ type: 'b', value: Buffer.from([0x63, 0x61, 0x74, 0x21]) },
+	{ type: 'm', value: Buffer.from([0x00, 0x90, 0x45, 0x65]) },
+];
+
+// The arguments as they are read back
+const receivedArgs = [
+	{ type: 'i', value: 42 },
+	{ type: 'f', value: 1 },
+	{ type: 's', value: 'hello world' },
+	{ type: 'T', value: true },
+	{ type: 'F', value: false },
+	{ type: 'b', value: new Uint8Array([0x63, 0x61, 0x74, 0x21]) },
+	{ type: 'm', value: new Uint8Array([0x00, 0x90, 0x45, 0x65]) },
+];
+
+const replyBundle = writeOscPacket({
+	timeTag: { raw: [0, 1] },
+	packets: [
+		{ address: '/a', args: [{ type: 'i', value: 10 }] },
+		{ address: '/f', args: [{ type: 'f', value: 1.5 }] },
+		{
+			timeTag: { raw: [0, 1] },
+			packets: [{ address: '/nested', args: [{ type: 's', value: 'deep' }] }],
+		},
+	],
+});
+
 describe('osc-feedback.js', () => {
-	describe('onDataHandler()', () => {
-		it('handles OSC bundle packets including int/float/string/blob/midi/bool', async () => {
-			// Description: Bundle elements should be stored in onDataReceived and trigger feedback/variable updates per element.
-			const blobBuf = Buffer.from([0x63, 0x61, 0x74, 0x21]); // "cat!"
-			const midiBuf = Buffer.from([0x00, 0x90, 0x45, 0x65]);
+	describe('onMessageReceived()', () => {
+		it('stores the arguments and updates the variables', () => {
+			const root = createRoot();
+			onMessageReceived(root, { address: '/test', args: receivedArgs });
 
-			const data = osc.writePacket(
-				{
-					timeTag: osc.timeTag(0),
-					packets: [
-						{ address: '/a', args: [{ type: 'i', value: 10 }] },
-						{ address: '/f', args: [{ type: 'f', value: 1.5 }] },
-						{ address: '/b', args: [{ type: 's', value: 'hi' }] },
-						{ address: '/blob', args: [{ type: 'b', value: blobBuf }] },
-						{ address: '/midiMessage', args: [{ type: 'm', value: midiBuf }] },
-						{ address: '/boolTrue', args: [{ type: 'T', value: true }] },
-						{ address: '/boolFalse', args: [{ type: 'F', value: false }] },
-					],
-				},
-				{ metadata: true },
+			assert.deepEqual(root.onDataReceived['/test'], receivedArgs);
+			assert.equal(root.checkAllFeedbacks.mock.callCount(), 1);
+
+			const variables = root.setVariableValues.mock.calls[0].arguments[0];
+			assert.equal(variables.latest_received_path, '/test');
+			assert.deepEqual(
+				variables.latest_received_args,
+				receivedArgs.map((a) => a.value),
 			);
+			assert.ok(variables.latest_received_raw.startsWith('/test 42 1 hello world true false'));
+		});
 
-			const root = {
-				log: mock.fn(),
-				onDataReceived: {},
-				checkAllFeedbacks: mock.fn(),
-				setVariableValues: mock.fn(),
-			};
+		it('stores a message without arguments as a null argument', () => {
+			const root = createRoot();
+			onMessageReceived(root, { address: '/empty', args: [] });
 
-			await onDataHandler(root, Buffer.from(data));
+			assert.deepEqual(root.onDataReceived['/empty'], [{ type: 'i', value: null }]);
+			const variables = root.setVariableValues.mock.calls[0].arguments[0];
+			assert.equal(variables.latest_received_raw, '/empty');
+			assert.equal(variables.latest_received_args, undefined);
+		});
 
+		it('converts int64 values, which are read as bigints', () => {
+			const root = createRoot();
+			onMessageReceived(root, {
+				address: '/long',
+				args: [
+					{ type: 'h', value: 5n },
+					{ type: 'h', value: 2n ** 60n },
+				],
+			});
+
+			assert.deepEqual(root.onDataReceived['/long'], [
+				{ type: 'h', value: 5 },
+				{ type: 'h', value: '1152921504606846976' },
+			]);
+			// Logged without throwing on the bigints
+			assert.equal(
+				root.log.mock.calls.some((c) => c.arguments[0] === 'error'),
+				false,
+			);
+		});
+	});
+});
+
+describe('transports', () => {
+	let cleanup = [];
+	afterEach(async () => {
+		for (const fn of cleanup.reverse()) await fn();
+		cleanup = [];
+	});
+
+	const track = (client) => {
+		cleanup.push(() => client.closeConnection());
+		return client;
+	};
+
+	// A device listening for UDP, recording what it receives
+	async function udpDevice() {
+		const socket = dgram.createSocket('udp4');
+		const received = [];
+		socket.on('message', (msg, rinfo) =>
+			received.push({ packet: readOscPacket(msg, { lenientAddresses: true }), rinfo }),
+		);
+		socket.bind(0, '127.0.0.1');
+		await once(socket, 'listening');
+		cleanup.push(() => socket.close());
+		return { socket, received, port: socket.address().port };
+	}
+
+	// A device accepting TCP connections, recording the raw data it receives
+	async function tcpDevice() {
+		const server = net.createServer();
+		const sockets = [];
+		const chunks = [];
+		server.on('connection', (socket) => {
+			sockets.push(socket);
+			socket.on('data', (data) => chunks.push(data));
+		});
+		server.listen(0, '127.0.0.1');
+		await once(server, 'listening');
+		cleanup.push(async () => {
+			for (const socket of sockets) socket.destroy();
+			server.close();
+		});
+		return { server, sockets, chunks, port: server.address().port, data: () => Buffer.concat(chunks) };
+	}
+
+	describe('UDP', () => {
+		it('sends typed arguments to the target', async () => {
+			const device = await udpDevice();
+			const root = createRoot();
+			const client = track(new OSCUDPClient(root, '127.0.0.1', device.port, undefined, false));
+
+			// Opens the connection on demand
+			await client.sendCommand('/test', sentArgs);
+			assert.equal(lastStatus(root), 'ok');
+
+			await waitFor(() => device.received.length === 1, 'the message');
+			assert.deepEqual(device.received[0].packet, { address: '/test', args: receivedArgs });
+
+			const variables = allVariables(root);
+			assert.equal(variables.latest_sent_path, '/test');
+			assert.ok(variables.latest_sent_raw.startsWith('/test 42 1 hello world'));
+		});
+
+		it('accepts addresses without a leading slash', async () => {
+			const device = await udpDevice();
+			const client = track(new OSCUDPClient(createRoot(), '127.0.0.1', device.port, undefined, false));
+
+			await client.sendCommand('noslash', [{ type: 'i', value: 1 }]);
+			await waitFor(() => device.received.length === 1, 'the message');
+		});
+
+		it('rejects invalid arguments, without sending them', async () => {
+			const device = await udpDevice();
+			const client = track(new OSCUDPClient(createRoot(), '127.0.0.1', device.port, undefined, false));
+
+			await assert.rejects(client.sendCommand('/bad', [{ type: 'i', value: 'abc' }]));
+			await client.sendCommand('/good', []);
+
+			await waitFor(() => device.received.length === 1, 'the message');
+			assert.equal(device.received[0].packet.address, '/good');
+		});
+
+		it('rejects a send which fails, without failing the connection', async () => {
+			const root = createRoot();
+			const client = track(new OSCUDPClient(root, '127.0.0.1', 0, undefined, false));
+
+			await assert.rejects(client.sendCommand('/test', []));
+			assert.equal(client.isConnected(), true);
+			assert.equal(lastStatus(root), 'ok');
+		});
+
+		it('lets several instances listen on the same source port', async () => {
+			const localPort = await freePort();
+			const first = track(new OSCUDPClient(createRoot(), '127.0.0.1', 9000, localPort, true));
+			const second = track(new OSCUDPClient(createRoot(), '127.0.0.1', 9000, localPort, true));
+
+			await first.openConnection();
+			await second.openConnection();
+		});
+
+		it('receives replies from the fixed source port when listening, including bundles', async () => {
+			const device = await udpDevice();
+			device.socket.on('message', (_msg, rinfo) => device.socket.send(replyBundle, rinfo.port, rinfo.address));
+
+			const localPort = await freePort();
+			const root = createRoot();
+			const client = track(new OSCUDPClient(root, '127.0.0.1', device.port, localPort, true));
+			await client.openConnection();
+			await client.sendCommand('/ping', []);
+
+			await waitFor(() => root.onDataReceived['/nested'], 'the reply');
+			assert.equal(device.received[0].rinfo.port, localPort);
 			assert.deepEqual(root.onDataReceived['/a'], [{ type: 'i', value: 10 }]);
 			assert.deepEqual(root.onDataReceived['/f'], [{ type: 'f', value: 1.5 }]);
-			assert.deepEqual(root.onDataReceived['/b'], [{ type: 's', value: 'hi' }]);
+			assert.deepEqual(root.onDataReceived['/nested'], [{ type: 's', value: 'deep' }]);
+			assert.equal(root.checkAllFeedbacks.mock.callCount(), 3);
 
-			// Blob and midi: verify the raw bytes
-			assert.equal(root.onDataReceived['/blob'].length, 1);
-			assert.equal(root.onDataReceived['/blob'][0].type, 'b');
-			assert.ok(Buffer.from(root.onDataReceived['/blob'][0].value).equals(blobBuf));
+			const variables = allVariables(root);
+			assert.equal(variables.latest_received_client, '127.0.0.1');
+			assert.equal(variables.latest_received_port, device.port);
+			assert.equal(variables.latest_received_path, '/nested');
+		});
 
-			assert.equal(root.onDataReceived['/midiMessage'].length, 1);
-			assert.equal(root.onDataReceived['/midiMessage'][0].type, 'm');
-			assert.ok(Buffer.from(root.onDataReceived['/midiMessage'][0].value).equals(midiBuf));
+		it('ignores replies when not listening', async () => {
+			const device = await udpDevice();
+			device.socket.on('message', (_msg, rinfo) => device.socket.send(replyBundle, rinfo.port, rinfo.address));
 
-			assert.deepEqual(root.onDataReceived['/boolTrue'], [{ type: 'T', value: true }]);
-			assert.deepEqual(root.onDataReceived['/boolFalse'], [{ type: 'F', value: false }]);
+			const root = createRoot();
+			const client = track(new OSCUDPClient(root, '127.0.0.1', device.port, undefined, false));
+			await client.sendCommand('/ping', []);
 
-			// Called per element
-			assert.equal(root.checkAllFeedbacks.mock.callCount(), 7);
-			assert.equal(root.setVariableValues.mock.callCount(), 7);
+			await waitFor(() => allVariables(root).latest_received_client, 'the reply');
+			assert.deepEqual(root.onDataReceived, {});
+			assert.equal(root.checkAllFeedbacks.mock.callCount(), 0);
+		});
 
-			// latest_received_args uses the raw value list (buffers and bools included)
-			const findVariablesFor = (path) =>
-				root.setVariableValues.mock.calls.find((c) => c.arguments[0]?.latest_received_path === path)?.arguments[0];
+		it('fails when the listen port is invalid', async () => {
+			const root = createRoot();
+			const client = track(new OSCUDPClient(root, '127.0.0.1', 9000, 'abc', true));
 
-			const blobVars = findVariablesFor('/blob');
-			assert.ok(blobVars);
-			assert.equal(blobVars.latest_received_args.length, 1);
-			assert.ok(Buffer.from(blobVars.latest_received_args[0]).equals(blobBuf));
+			await assert.rejects(client.openConnection(), /localPort must be a valid UDP port/);
+			assert.equal(lastStatus(root), 'connection_failure');
+			assert.equal(client.isConnected(), false);
+		});
 
-			assert.deepEqual(findVariablesFor('/boolTrue').latest_received_args, [true]);
-			assert.deepEqual(findVariablesFor('/boolFalse').latest_received_args, [false]);
+		it('fails when the listen port is in use', async () => {
+			const device = await udpDevice();
+			const root = createRoot();
+			const client = track(new OSCUDPClient(root, '127.0.0.1', 9000, device.port, true));
+
+			await assert.rejects(client.openConnection(), /EADDRINUSE/);
+			assert.equal(lastStatus(root), 'connection_failure');
+			assert.equal(client.isConnected(), false);
+		});
+	});
+
+	describe('TCP (SLIP)', () => {
+		it('sends SLIP framed packets', async () => {
+			const device = await tcpDevice();
+			const root = createRoot();
+			const client = track(new OSCTCPClient(root, '127.0.0.1', device.port, false));
+
+			await client.sendCommand('/test', sentArgs);
+			assert.equal(lastStatus(root), 'ok');
+
+			const expected = slip.encode(writeOscPacket({ address: '/test', args: sentArgs }));
+			await waitFor(() => device.data().length >= expected.length, 'the message');
+
+			const data = device.data();
+			assert.equal(data[0], 0xc0);
+			assert.equal(data.at(-1), 0xc0);
+			assert.deepEqual(new Uint8Array(data), expected);
+		});
+
+		it('receives packets split across chunks when listening', async () => {
+			const device = await tcpDevice();
+			const root = createRoot();
+			const client = track(new OSCTCPClient(root, '127.0.0.1', device.port, true));
+			await client.openConnection();
+			await waitFor(() => device.sockets.length === 1, 'the connection');
+
+			const framed = Buffer.from(slip.encode(replyBundle));
+			device.sockets[0].write(framed.subarray(0, 10));
+			await new Promise((resolve) => setTimeout(resolve, 20));
+			device.sockets[0].write(framed.subarray(10));
+
+			await waitFor(() => root.onDataReceived['/nested'], 'the reply');
+			assert.deepEqual(root.onDataReceived['/a'], [{ type: 'i', value: 10 }]);
+		});
+
+		it('works with a device using @companion-app/osc', async () => {
+			const device = await tcpDevice();
+			const received = [];
+			device.server.on('connection', (socket) => {
+				const port = new OscTcpPort({ socket });
+				port.on('message', (message) => {
+					received.push(message);
+					port.send({ address: '/reply', args: [{ type: 's', value: 'pong' }] });
+				});
+			});
+
+			const root = createRoot();
+			const client = track(new OSCTCPClient(root, '127.0.0.1', device.port, true));
+			await client.sendCommand('/ping', [{ type: 'i', value: 1 }]);
+
+			await waitFor(() => root.onDataReceived['/reply'], 'the reply');
+			assert.deepEqual(received, [{ address: '/ping', args: [{ type: 'i', value: 1 }] }]);
+			assert.deepEqual(root.onDataReceived['/reply'], [{ type: 's', value: 'pong' }]);
+		});
+
+		it('fails when the connection is refused', async () => {
+			const root = createRoot();
+			const client = track(new OSCTCPClient(root, '127.0.0.1', await freePort(), false));
+
+			await assert.rejects(client.sendCommand('/test', []), /ECONNREFUSED/);
+			assert.equal(lastStatus(root), 'connection_failure');
+			assert.equal(client.isConnected(), false);
+		});
+
+		it('reconnects on the next send after the device disconnects', async () => {
+			const device = await tcpDevice();
+			const root = createRoot();
+			const client = track(new OSCTCPClient(root, '127.0.0.1', device.port, false));
+			await client.openConnection();
+			await waitFor(() => device.sockets.length === 1, 'the connection');
+
+			device.sockets[0].destroy();
+			await waitFor(() => !client.isConnected(), 'the disconnection');
+			assert.equal(lastStatus(root), 'disconnected');
+
+			await client.sendCommand('/again', []);
+			assert.equal(lastStatus(root), 'ok');
+			await waitFor(() => device.sockets.length === 2 && device.chunks.length > 0, 'the message');
+		});
+	});
+
+	describe('TCP (Raw)', () => {
+		it('sends unframed packets, keeping the argument types', async () => {
+			const device = await tcpDevice();
+			const client = track(new OSCRawClient(createRoot(), '127.0.0.1', device.port, false));
+
+			// A float with an integer value, which osc-js used to send as an int
+			await client.sendCommand('/a', [{ type: 'f', value: 1 }]);
+
+			const expected = Buffer.from('2f610000' + '2c660000' + '3f800000', 'hex');
+			await waitFor(() => device.data().length >= expected.length, 'the message');
+			assert.deepEqual(device.data(), expected);
+		});
+
+		it('sends OSC MIDI as MIDI', async () => {
+			const device = await tcpDevice();
+			const client = track(new OSCRawClient(createRoot(), '127.0.0.1', device.port, false));
+
+			await client.sendCommand('/midi', [sentArgs[6]]);
+			await waitFor(() => device.data().length >= 16, 'the message');
+			assert.deepEqual(readOscPacket(device.data()).args, [receivedArgs[6]]);
+		});
+
+		it('receives several packets written back to back', async () => {
+			const device = await tcpDevice();
+			const root = createRoot();
+			const client = track(new OSCRawClient(root, '127.0.0.1', device.port, true));
+			await client.openConnection();
+			await waitFor(() => device.sockets.length === 1, 'the connection');
+
+			device.sockets[0].write(
+				Buffer.concat([
+					writeOscPacket({ address: '/one', args: [{ type: 'i', value: 1 }] }),
+					writeOscPacket({ address: '/two', args: [] }),
+					writeOscPacket({ address: '/three', args: receivedArgs }),
+					// A bundle has no length, so continues to the end of the data
+					replyBundle,
+				]),
+			);
+
+			await waitFor(() => root.onDataReceived['/nested'], 'the messages');
+			assert.deepEqual(root.onDataReceived['/one'], [{ type: 'i', value: 1 }]);
+			assert.deepEqual(root.onDataReceived['/two'], [{ type: 'i', value: null }]);
+			assert.deepEqual(root.onDataReceived['/nested'], [{ type: 's', value: 'deep' }]);
+			assert.deepEqual(root.onDataReceived['/three'], receivedArgs);
+		});
+
+		it('logs malformed data, and carries on', async () => {
+			const device = await tcpDevice();
+			const root = createRoot();
+			const client = track(new OSCRawClient(root, '127.0.0.1', device.port, true));
+			await client.openConnection();
+			await waitFor(() => device.sockets.length === 1, 'the connection');
+
+			device.sockets[0].write(Buffer.from('#garbage'));
+			await waitFor(
+				() => root.log.mock.calls.some((c) => /malformed/.test(c.arguments[1])),
+				'the malformed data to be logged',
+			);
+
+			device.sockets[0].write(writeOscPacket({ address: '/ok', args: [] }));
+			await waitFor(() => root.onDataReceived['/ok'], 'the message');
+			assert.equal(client.isConnected(), true);
 		});
 	});
 });
