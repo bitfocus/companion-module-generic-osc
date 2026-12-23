@@ -35,12 +35,14 @@ export default class OSCInstance extends InstanceBase {
 	// When module gets deleted
 	async destroy() {
 		this.log('debug', 'destroy');
+		await this.client?.closeConnection();
+		this.client = null;
 	}
 
 	async configUpdated(config) {
 		this.config = config;
 
-		if (this.client && this.client.isConnected()) {
+		if (this.client) {
 			await this.client
 				.closeConnection()
 				.then(() => {
